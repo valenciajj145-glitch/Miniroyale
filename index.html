@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Mini Royale IA Avanzada</title>
+<style>
+body {background:#1e1e1e; margin:0; overflow:hidden; font-family:'Arial Black', Gadget, sans-serif; color:white;}
+#loadingScreen,#mainMenu,#gameScreen {position:fixed;top:0;left:0;width:100%;height:100%; display:flex;flex-direction:column; justify-content:center; align-items:center; text-align:center; transition:opacity .5s;}
+#loadingScreen {background:#000; z-index:100;}
+#loadingText {font-size:80px;color:#ffcc00;margin-bottom:50px;text-shadow:4px 4px #e00;}
+#progressBarContainer {width:80%;max-width:400px;height:30px;background:#333;border:3px solid #ffcc00;border-radius:15px;overflow:hidden;}
+#progressBar {height:100%; width:0%; background: linear-gradient(90deg,#ff6600,#ffcc00); transition:width 3.5s linear;}
+#mainMenu {display:none; background: linear-gradient(to bottom,#304e7c,#1e1e1e); z-index:90; opacity:1;}
+#menuTitle {font-size:70px;color:#ffcc00;margin-bottom:50px;text-shadow:4px 4px #e00;}
+#playButton {padding:20px 60px;font-size:30px;background:#4CAF50;color:white;border:4px solid #1e4620;border-radius:10px;cursor:pointer;}
+#gameScreen {display:none; background:#1e1e1e;}
+#game {background:#3ba55d; display:block;margin:auto;border:4px solid #000;}
+#cards {position:fixed; bottom:20px; left:50%; transform:translateX(-50%); display:flex; gap:12px;}
+.card {position:relative;background:#ffcf80;padding:12px 18px;border-radius:10px;border:3px solid #644200;font-size:18px; cursor:pointer;width:120px; height:60px; display:flex; align-items:center; justify-content:center;}
+.card.selected{border-color:red; box-shadow:0 0 10px red;}
+.cooldown-overlay{position:absolute; top:0; left:0; width:100%; height:0%; background:rgba(0,0,0,0.6); border-radius:7px;}
+#gameOverOverlay{position:absolute; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.7); display:none; justify-content:center; align-items:center; flex-direction:column;}
+#restartButton{padding:15px 30px; font-size:24px; background:#ff3333; border:none; border-radius:8px; cursor:pointer;}
+</style>
+</head>
+<body>
+
+<div id="loadingScreen">
+  <div id="loadingText">Mini Royale</div>
+  <div id="progressBarContainer"><div id="progressBar"></div></div>
+</div>
+
+<div id="mainMenu">
+  <div id="menuTitle">Mini Royale</div>
+  <button id="playButton">JUGAR</button>
+</div>
+
+<div id="gameScreen">
+  <canvas id="game" width="600" height="900"></canvas>
+  <div id="cards">
+    <div class="card" data-card="caballero">CABALLERO (3)<div class="cooldown-overlay"></div></div>
+    <div class="card" data-card="gigante">GIGANTE (5)<div class="cooldown-overlay"></div></div>
+    <div class="card" data-card="mago">MAGO (4)<div class="cooldown-overlay"></div></div>
+    <div class="card" data-card="arquero">ARQUERO (2)<div class="cooldown-overlay"></div></div>
+  </div>
+  <div id="gameOverOverlay">
+    <div id="gameOverText"></div>
+    <button id="restartButton" onclick="location.reload()">Reiniciar</button>
+  </div>
+</div>
+
+<script>
+// --- CARTAS ---
+const CARD_SPECS = {
+  caballero:{hp:350,damage:18,speed:1.2,cost:3,range:50,attackSpeed:800,isRanged:false,color:"#ffe0b3"},
+  gigante:{hp:1200,damage:40,speed:0.6,cost:5,range:40,attackSpeed:1500,isRanged:false,color:"#ffe0b3",onlyTowers:true},
+  mago:{hp:200,damage:35,speed:1,cost:4,range:150,attackSpeed:1200,isRanged:true,color:"#99d9ea"},
+  arquero:{hp:120,damage:14,speed:1.3,cost:2,range:130,attackSpeed:900,isRanged:true,color:"#7fe8ff"}
+};
+
+const ENEMY_COLOR="#b7c6ff",TOWER_HP=1400,KING_HP=2300;
+let elixir=5, elixirMultiplier=1, matchTime=120;
+let units=[], arrows=[], gameStarted=false, selectedCardType=null, gameRunning=true;
+let playerCoronas=0, enemyCoronas=0;
+let crownAnimation = {active:false,opacity:0};
+let enemyElixir = 5;
+
+// Canvas
+const canvas=document.getElementById("game"), ctx=canvas.getContext("2d");
+
+// --- CLASES ---
+class Unit {
+  constructor(type,x,y,isPlayer){
+    Object.assign(this,CARD_SPECS[type]);
+    this.x=x; this.y=y; this.isPlayer=isPlayer;
+    this.maxHp=this.hp; this.lastAttack=0; this.type=type;
+    this.color=isPlayer?this.color:ENEMY_COLOR;
+    this.damageFlash=0;
+  }
+  findTarget(enemies,towers){
+    let target=null,distMin=Infinity;
+    if(!this.onlyTowers){
+      for(const e of enemies){if(e.hp<=0)continue; const d=Math.hypot(e.x-this.x,e.y-this.y); if(d<distMin){distMin=d;target=e;}}
+    }
+    for(const t of towers){if(t.hp<=0)continue; const d=Math.hypot(t.x-this.x,t.y-this.y); if(d<distMin){distMin=d;target=t;}}
+    return {target,distMin};
+  }
+  update(enemies,towers){
+    const {target,distMin}=this.findTarget(enemies,towers);
+    if(!target) return;
+    if(distMin<this.range){
+      if(Date.now()-this.lastAttack>this.attackSpeed){
+        this.lastAttack=Date.now();
+        if(!this.isRanged){ target.hp-=this.damage; target.damageFlash=5; }
+        else arrows.push(new Arrow(this.x,this.y,target,this.damage,this.color));
+      }
+    } else {
+      const angle=Math.atan2(target.y-this.y,target.x-this.x);
+      this.x+=Math.cos(angle)*this.speed;
+      this.y+=Math.sin(angle)*this.speed;
+    }
+  }
+  draw(ctx){
+    ctx.fillStyle=this.damageFlash>0?"red":this.color;
+    ctx.beginPath(); ctx.arc(this.x,this.y-12,12,0,Math.PI*2); ctx.fill();
+    ctx.fillRect(this.x-10,this.y,20,25);
+    ctx.fillStyle="red"; ctx.fillRect(this.x-12,this.y-20,24,4);
+    ctx.fillStyle="lime";
+    ctx.fillRect(this.x-12,this.y-20,(this.hp/this.maxHp)*24,4);
+    if(this.damageFlash>0) this.damageFlash--;
+  }
+}
+
+class Tower{
+  constructor(x,y,isKing,isPlayer){
+    this.x=x; this.y=y; this.isKing=isKing; this.isPlayer=isPlayer;
+    this.hp=isKing?KING_HP:TOWER_HP; this.maxHp=this.hp;
+    this.active=!isKing; this.destroyed=false;
+    this.crownValue=isKing?3:1; this.lastShot=0; this.shotSpeed=1000; this.range=250; this.damage=30;
+    this.damageFlash=0;
+  }
+  shoot(targets){
+    if(this.hp<=0||(this.isKing&&!this.active))return;
+    let nearest=null,distMin=this.range;
+    for(const u of targets){if(u.hp>0){const d=Math.hypot(u.x-this.x,u.y-this.y); if(d<distMin){distMin=d;nearest=u;}}}
+    if(nearest && Date.now()-this.lastShot>this.shotSpeed){
+      this.lastShot=Date.now();
+      arrows.push(new Arrow(this.x,this.y,nearest,this.damage,"white"));
+    }
+  }
+  draw(ctx){
+    if(this.hp<=0) return;
+    ctx.fillStyle=this.damageFlash>0?"red":(this.isKing?"#ffd35e":"#ffe690");
+    ctx.fillRect(this.x-30,this.y-50,60,100);
+    ctx.fillStyle="red";
+    ctx.fillRect(this.x-30,this.y-60,60,7);
+    ctx.fillStyle="lime";
+    ctx.fillRect(this.x-30,this.y-60,(this.hp/this.maxHp)*60,7);
+    ctx.strokeStyle="black"; ctx.lineWidth=2;
+    ctx.strokeRect(this.x-30,this.y-60,60,7);
+    if(this.damageFlash>0) this.damageFlash--;
+  }
+}
+
+class Arrow{
+  constructor(x,y,target,damage,color){
+    this.x=x; this.y=y; this.target=target; this.damage=damage; this.color=color; this.speed=8;
+  }
+  update(){
+    if(!this.target||this.target.hp<=0) return true;
+    const dx=this.target.x-this.x, dy=this.target.y-this.y;
+    const d=Math.hypot(dx,dy);
+    if(d<this.speed){ this.target.hp-=this.damage; this.target.damageFlash=5; return true;}
+    const angle=Math.atan2(dy,dx);
+    this.x+=Math.cos(angle)*this.speed; this.y+=Math.sin(angle)*this.speed;
+    return false;
+  }
+  draw(ctx){ctx.fillStyle=this.color; ctx.fillRect(this.x-2,this.y-2,4,4);}
+}
+
+// --- TORRES ---
+const towers={
+  player:[new Tower(200,780,false,true), new Tower(400,780,false,true), new Tower(300,880,true,true)],
+  enemy:[new Tower(200,120,false,false), new Tower(400,120,false,false), new Tower(300,20,true,false)]
+};
+
+// --- SPAWN ---
+function spawnUnit(type,x,y,isPlayer){
+  if(isPlayer){ if(elixir<CARD_SPECS[type].cost) return; if(y<450) return; elixir-=CARD_SPECS[type].cost; }
+  else { if(enemyElixir<CARD_SPECS[type].cost) return; enemyElixir-=CARD_SPECS[type].cost; }
+  units.push(new Unit(type,x,y,isPlayer));
+}
+
+// --- PANTALLA ---
+const loadingScreen=document.getElementById("loadingScreen"),
+      mainMenu=document.getElementById("mainMenu"),
+      gameScreen=document.getElementById("gameScreen"),
+      progressBar=document.getElementById("progressBar"),
+      playButton=document.getElementById("playButton");
+
+function startLoading(){
+  progressBar.style.width="100%";
+  setTimeout(()=>{loadingScreen.style.opacity="0"; setTimeout(()=>{loadingScreen.style.display="none"; mainMenu.style.display="flex";},500);},3500);
+}
+startLoading();
+
+playButton.onclick=()=>{
+  mainMenu.style.opacity="0";
+  setTimeout(()=>{mainMenu.style.display="none"; gameScreen.style.display="flex"; gameStarted=true; startGameIntervals();},400);
+};
+
+// --- CARTAS ---
+document.querySelectorAll(".card").forEach(c=>{
+  c.onclick=()=>{
+    document.querySelectorAll(".card").forEach(x=>x.classList.remove("selected"));
+    c.classList.add("selected");
+    selectedCardType=c.dataset.card;
+  }
+});
+
+canvas.onclick=e=>{
+  if(!selectedCardType) return;
+  let r=canvas.getBoundingClientRect();
+  spawnUnit(selectedCardType, e.clientX-r.left, e.clientY-r.top, true);
+  selectedCardType=null;
+  document.querySelectorAll(".card").forEach(x=>x.classList.remove("selected"));
+};
+
+// --- INTERVALS ---
+function startGameIntervals(){
+  setInterval(()=>{if(elixir<10) elixir+=0.1*elixirMultiplier;},100);
+  setInterval(()=>{matchTime--; if(matchTime===60) elixirMultiplier=2; if(matchTime<=0) endGameByTime();},1000);
+
+  // IA avanzada
+  setInterval(()=>{
+    if(!gameRunning) return;
+    enemyElixir = Math.min(10, enemyElixir+0.1);
+    const enemyTowersAlive = towers.player.filter(t=>t.hp>0);
+    if(enemyTowersAlive.length===0) return;
+    let cardType = null;
+    let x;
+    const lowHpTower = enemyTowersAlive.find(t=>t.hp<600);
+    if(lowHpTower && enemyElixir>=CARD_SPECS.gigante.cost){ cardType='gigante'; x=lowHpTower.x; }
+    else if(enemyElixir>=CARD_SPECS.mago.cost && Math.random()<0.6){ cardType='mago'; x=Math.random()<0.5?200:400; }
+    else if(enemyElixir>=CARD_SPECS.arquero.cost && Math.random()<0.5){ cardType='arquero'; x=Math.random()<0.5?200:400; }
+    else if(enemyElixir>=CARD_SPECS.caballero.cost){ cardType='caballero'; x=Math.random()<0.5?200:400; }
+    if(cardType) spawnUnit(cardType,x,140,false);
+  },1000);
+}
+
+// --- FIN DE JUEGO ---
+function endGameByTime(){
+  let res="EMPATE 🤝";
+  if(playerCoronas>enemyCoronas) res="¡VICTORIA! 🏆";
+  else if(enemyCoronas>playerCoronas) res="DERROTA 😭";
+  endGame(res);
+}
+function endGame(resultText){
+  gameRunning=false;
+  document.getElementById("gameOverText").innerHTML=resultText;
+  document.getElementById("gameOverOverlay").style.display="flex";
+}
+
+// --- LOOP ---
+function update(){
+  const playerUnits=units.filter(u=>u.isPlayer);
+  const enemyUnits=units.filter(u=>!u.isPlayer);
+
+  playerUnits.forEach(u=>u.update(enemyUnits,towers.enemy));
+  enemyUnits.forEach(u=>u.update(playerUnits,towers.player));
+
+  towers.player.forEach(t=>t.shoot(enemyUnits));
+  towers.enemy.forEach(t=>t.shoot(playerUnits));
+
+  arrows=arrows.filter(a=>!a.update());
+  units=units.filter(u=>u.hp>0);
+
+  // Revisión torres
+  function checkTower(towerList,isPlayer){
+    for(const t of towerList){
+      if(t.hp<=0 && !t.destroyed){
+        t.destroyed=true;
+        if(isPlayer){ enemyCoronas+=t.crownValue; } 
+        else { playerCoronas+=t.crownValue; }
+        crownAnimation.active=true; crownAnimation.opacity=1;
+        if(t.isKing) endGame(isPlayer?"¡DERROTA! La Torre del Rey ha caído 😭":"¡VICTORIA! La Torre del Rey ha caído 🏆");
+      }
+    }
+  }
+  checkTower(towers.player,true);
+  checkTower(towers.enemy,false);
+}
+
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle="#3ba55d"; ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle="#3a77ff"; ctx.fillRect(0,420,canvas.width,60);
+  ctx.fillStyle="#c69c6d"; ctx.fillRect(150,420,100,60);
+  ctx.fillRect(350,420,100,60);
+
+  towers.player.forEach(t=>t.draw(ctx));
+  towers.enemy.forEach(t=>t.draw(ctx));
+  units.forEach(u=>u.draw(ctx));
+  arrows.forEach(a=>a.draw(ctx));
+
+  // Elixir
+  ctx.fillStyle="#222"; ctx.fillRect(170,840,260,22);
+  ctx.fillStyle=elixirMultiplier===2?"#ff66ff":"#7a00ff";
+  ctx.fillRect(170,840,(elixir/10)*260,22);
+  ctx.fillStyle="white"; ctx.font="20px Arial Black"; ctx.fillText(`${Math.floor(elixir)}/10`,260,835);
+
+  // Tiempo
+  ctx.fillStyle=matchTime<=10?"red":"white";
+  ctx.font="28px Arial Black";
+  ctx.fillText(`${Math.floor(matchTime/60)}:${String(matchTime%60).padStart(2,'0')}`,260,60);
+
+  // Coronas
+  ctx.font="24px Comic Sans MS";
+  ctx.fillText("👑 "+playerCoronas,500,40);
+  ctx.fillText(enemyCoronas+" 👑",100,40);
+
+  // Animación coronas
+  if(crownAnimation.active){
+    ctx.globalAlpha=crownAnimation.opacity;
+    ctx.fillStyle="yellow";
+    ctx.font="bold 90px Comic Sans MS";
+    ctx.textAlign="center";
+    ctx.fillText("¡CORONA!", canvas.width/2, canvas.height/2);
+    ctx.globalAlpha=1;
+    crownAnimation.opacity -= 0.02;
+    if(crownAnimation.opacity<=0) crownAnimation.active=false;
+  }
+}
+
+function loop(){ if(gameStarted) update(); draw(); requestAnimationFrame(loop);}
+loop();
+</script>
+</body>
+</html>
